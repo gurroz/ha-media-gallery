@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactiveElement } from "lit";
 import "../../src/ha-gallery.js";
 import {
@@ -29,7 +29,52 @@ function qa(card: HaGallery, selector: string): Element[] {
   return deepQueryAll(card.shadowRoot, selector);
 }
 
+const securityRootId = "media-source://media_source/local/security";
+const terraceId = `${securityRootId}/Терраса`;
+const nestedId = `${terraceId}/2026`;
+const firstPhotoId = `${terraceId}/2026-12-07_22-15-00_01.jpg`;
+const secondPhotoId = `${terraceId}/2026-12-07_22-16-00_02.jpg`;
+const nestedPhotoId = `${nestedId}/photo 03.jpg`;
+
+const securityRoot = folder(securityRootId, "Security", [
+  folder(terraceId, "Терраса"),
+]);
+const terrace = folder(terraceId, "Терраса", [
+  image(firstPhotoId, "First photo"),
+  image(secondPhotoId, "Second photo"),
+]);
+const nested = folder(nestedId, "2026", [
+  image(nestedPhotoId, "Nested photo"),
+]);
+
+async function createDeepLinkCard(
+  photoQuery: string | null,
+  browse: Record<string, ReturnType<typeof folder>> = {
+    [securityRootId]: securityRoot,
+    [terraceId]: terrace,
+    [nestedId]: nested,
+  }
+): Promise<{ card: HaGallery; calls: Array<Record<string, unknown>> }> {
+  const suffix = photoQuery === null ? "" : `?photo=${photoQuery}`;
+  history.replaceState({}, "", `/ui-lovelace-minimalist/security${suffix}`);
+  const card = document.createElement("ha-gallery") as HaGallery;
+  card.setConfig({
+    type: "custom:ha-gallery",
+    title: "Security archive",
+    media_content_id: securityRootId,
+  });
+  const fake = createFakeHass({ browse });
+  card.hass = fake.hass;
+  document.body.append(card);
+  await settle(card as unknown as ReactiveElement);
+  return { card, calls: fake.calls };
+}
+
 describe("ha-gallery", () => {
+  beforeEach(() => {
+    history.replaceState({}, "", "/");
+  });
+
   it("renders browsed folders, images, and videos", async () => {
     const card = await createCard();
 
@@ -96,6 +141,174 @@ describe("ha-gallery", () => {
     (q(card, ".lightbox-close") as HTMLElement).click();
     await settle(card as unknown as ReactiveElement);
     expect(q(card, ".lightbox")).toBeNull();
+  });
+
+  it("opens a photo from the URL in its folder context", async () => {
+    const { card, calls } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-15-00_01.jpg"
+    );
+
+    expect(q(card, ".lightbox")).not.toBeNull();
+    expect(q(card, ".lightbox-title")?.textContent).toBe("First photo");
+    expect(calls).toContainEqual({
+      type: "media_source/resolve_media",
+      media_content_id: firstPhotoId,
+      expires: 3600,
+    });
+
+    (q(card, '[aria-label="Next image"]') as HTMLElement).click();
+    await settle(card as unknown as ReactiveElement);
+    expect(q(card, ".lightbox-title")?.textContent).toBe("Second photo");
+  });
+
+  it("decodes Cyrillic and spaces in the photo parameter", async () => {
+    const { card } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-16-00_02.jpg"
+    );
+    expect(q(card, ".lightbox-title")?.textContent).toBe("Second photo");
+  });
+
+  it("opens a photo from a nested folder", async () => {
+    const { card, calls } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026/photo%2003.jpg"
+    );
+    expect(q(card, ".lightbox-title")?.textContent).toBe("Nested photo");
+    expect(calls).toContainEqual({
+      type: "media_source/browse_media",
+      media_content_id: nestedId,
+    });
+  });
+
+  it("does nothing without a photo parameter", async () => {
+    const { card, calls } = await createDeepLinkCard(null);
+    expect(q(card, ".lightbox")).toBeNull();
+    expect(
+      calls.some((call) => call.type === "media_source/resolve_media")
+    ).toBe(false);
+  });
+
+  it("rejects malformed photo paths", async () => {
+    const { card, calls } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0//photo.jpg"
+    );
+    expect(q(card, ".lightbox")).toBeNull();
+    expect(
+      calls.some((call) => call.type === "media_source/resolve_media")
+    ).toBe(false);
+  });
+
+  it("rejects path traversal, including URL-encoded traversal", async () => {
+    const raw = await createDeepLinkCard("../secret.jpg");
+    expect(q(raw.card, ".lightbox")).toBeNull();
+
+    raw.card.remove();
+    const encoded = await createDeepLinkCard("%2E%2E/secret.jpg");
+    expect(q(encoded.card, ".lightbox")).toBeNull();
+
+    encoded.card.remove();
+    const doubleEncoded = await createDeepLinkCard("%252E%252E/secret.jpg");
+    expect(q(doubleEncoded.card, ".lightbox")).toBeNull();
+    expect(
+      [...raw.calls, ...encoded.calls, ...doubleEncoded.calls].some(
+        (call) => call.type === "media_source/resolve_media"
+      )
+    ).toBe(false);
+  });
+
+  it("leaves the gallery open when the photo no longer exists", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { card, calls } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/missing.jpg"
+    );
+    expect(q(card, ".lightbox")).toBeNull();
+    expect(q(card, ".folder-card")?.textContent).toContain("Терраса");
+    expect(
+      calls.some((call) => call.type === "media_source/resolve_media")
+    ).toBe(false);
+    expect(warn).toHaveBeenCalledOnce();
+    warn.mockRestore();
+  });
+
+  it("switches to a new photo when Home Assistant changes location", async () => {
+    const { card } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-15-00_01.jpg"
+    );
+    history.pushState(
+      {},
+      "",
+      "/ui-lovelace-minimalist/security?photo=%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-16-00_02.jpg"
+    );
+    window.dispatchEvent(new Event("location-changed"));
+    await settle(card as unknown as ReactiveElement);
+
+    expect(q(card, ".lightbox-title")?.textContent).toBe("Second photo");
+    expect(window.location.hash).toBe("#ha-gallery-lightbox");
+  });
+
+  it("closes a stale photo when navigation has no photo parameter", async () => {
+    const { card } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-15-00_01.jpg"
+    );
+    history.pushState({}, "", "/ui-lovelace-minimalist/security");
+    window.dispatchEvent(new Event("location-changed"));
+    await settle(card as unknown as ReactiveElement);
+
+    expect(q(card, ".lightbox")).toBeNull();
+  });
+
+  it("closes a stale photo when the new target does not exist", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { card } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-15-00_01.jpg"
+    );
+    history.pushState(
+      {},
+      "",
+      "/ui-lovelace-minimalist/security?photo=%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/missing.jpg"
+    );
+    window.dispatchEvent(new Event("location-changed"));
+    await settle(card as unknown as ReactiveElement);
+
+    expect(q(card, ".lightbox")).toBeNull();
+    warn.mockRestore();
+  });
+
+  it("rejects malformed percent encoding in the photo parameter", async () => {
+    const { card, calls } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/%ZZ.jpg"
+    );
+    expect(q(card, ".lightbox")).toBeNull();
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "media_source/browse_media" &&
+          call.media_content_id === terraceId
+      )
+    ).toBe(false);
+  });
+
+  it("stays closed after dismissing a deep-linked photo", async () => {
+    const { card } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-15-00_01.jpg"
+    );
+    (q(card, ".lightbox-close") as HTMLElement).click();
+    await settle(card as unknown as ReactiveElement);
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+    expect(q(card, ".lightbox")).toBeNull();
+    expect(q(card, ".folder-card")?.textContent).toContain("Терраса");
+  });
+
+  it("reopens the same photo for a later navigation event", async () => {
+    const { card } = await createDeepLinkCard(
+      "%D0%A2%D0%B5%D1%80%D1%80%D0%B0%D1%81%D0%B0/2026-12-07_22-15-00_01.jpg"
+    );
+    (q(card, ".lightbox-close") as HTMLElement).click();
+    await settle(card as unknown as ReactiveElement);
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+
+    window.dispatchEvent(new Event("location-changed"));
+    await settle(card as unknown as ReactiveElement);
+    expect(q(card, ".lightbox-title")?.textContent).toBe("First photo");
   });
 
   it("closes the lightbox on browser back without leaving the gallery", async () => {
