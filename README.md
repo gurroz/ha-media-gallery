@@ -22,6 +22,7 @@ Uses the built-in [Media Source](https://www.home-assistant.io/integrations/medi
 - Search by file or folder name
 - Filter by images, videos, or both
 - Lightbox for full-screen viewing
+- Deep links that open a specific image in the lightbox
 - Pinch / scroll zoom and drag to pan (images)
 - Slideshow (current folder, or recursive across subfolders)
 - Sequential or random slideshow order
@@ -133,6 +134,33 @@ media_content_id: media-source://media_source/local/photos
 slideshow_interval: 8
 slideshow_order: random
 ```
+
+### Open a photo from a URL
+
+Add a `photo` query parameter to the dashboard URL. Its value is a path
+relative to the card's `media_content_id`:
+
+```text
+/ui-lovelace-minimalist/security?photo=Терраса/2026-12-07_22-15-00_01.jpg
+```
+
+The card browses the photo's parent folder and resolves the image through Home
+Assistant Media Source, so protected local media does not need to be exposed
+under `/local`. Cyrillic, spaces, URL-encoded characters, and nested folders
+are supported. The lightbox includes the other images in the same folder for
+previous/next navigation. Invalid paths and photos that no longer exist are
+ignored safely.
+
+For a Home Assistant Companion App notification, URL-encode each dynamic path
+segment independently:
+
+```yaml
+clickAction: "/ui-lovelace-minimalist/security?photo={{ door_name | urlencode }}/{{ filename | urlencode }}"
+```
+
+Android's Back button closes the lightbox first and leaves the gallery open.
+Closing the lightbox does not immediately reopen the same photo; opening a new
+notification, including one for the same photo, opens it again.
 
 ## Usage
 

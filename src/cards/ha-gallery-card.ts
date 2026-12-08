@@ -19,6 +19,11 @@ import {
   isMediaItem,
 } from "../domain/media.js";
 import {
+  deepLinkedPhoto,
+  photoQueryValue,
+} from "../domain/deep-link.js";
+import {
+  LIGHTBOX_HISTORY_HASH,
   pushLightboxHistory,
   restoreLocation,
   snapshotLocation,
@@ -70,6 +75,153 @@ export class HaGallery extends LitElement {
   private _lightboxHistory = false;
   private _ignoreLightboxPop = false;
   private _lightboxReturnUrl = "";
+  private _activeDeepLinkMediaContentId = "";
+  private _deepLinkRequestGeneration = 0;
+  private _ignoreNextLocationChanged = false;
+
+  private readonly _onLocationChanged = (): void => {
+    if (this._ignoreNextLocationChanged) {
+      this._ignoreNextLocationChanged = false;
+      return;
+    }
+    void this._openDeepLinkedPhoto(true);
+  };
+
+  private async _openDeepLinkedPhoto(force = false): Promise<void> {
+    if (this.preview || !this.hass?.connection) return;
+
+    const photo = photoQueryValue(window.location.search);
+    if (!photo) {
+      this._deepLinkRequestGeneration += 1;
+      if (force && this._activeDeepLinkMediaContentId) {
+        this._dismissStaleDeepLinkedPhoto();
+      }
+      this._activeDeepLinkMediaContentId = "";
+      return;
+    }
+
+    const target = deepLinkedPhoto(this._initialBrowseId(), photo);
+    if (!target) {
+      this._deepLinkRequestGeneration += 1;
+      if (force && this._activeDeepLinkMediaContentId) {
+        this._dismissStaleDeepLinkedPhoto();
+      }
+      this._activeDeepLinkMediaContentId = "";
+      return;
+    }
+    if (
+      !force &&
+      this._activeDeepLinkMediaContentId === target.mediaContentId
+    ) {
+      return;
+    }
+    const requestGeneration = ++this._deepLinkRequestGeneration;
+    this._activeDeepLinkMediaContentId = target.mediaContentId;
+
+    try {
+      const current = this._gallery.currentItem;
+      const parent =
+        current?.media_content_id === target.parentMediaContentId
+          ? current
+          : await this._mediaClient.browse(target.parentMediaContentId);
+      if (
+        !this._isCurrentDeepLink(requestGeneration, target.mediaContentId)
+      ) {
+        return;
+      }
+
+      const images = (parent.children ?? []).filter(isImageItem);
+      const index = images.findIndex(
+        (item) => item.media_content_id === target.mediaContentId
+      );
+      if (index < 0) {
+        throw new Error(`Photo not found: ${photo}`);
+      }
+
+      const item = images[index];
+      const url = await this._resolveMedia(item);
+      if (!url) {
+        if (
+          this._isCurrentDeepLink(requestGeneration, target.mediaContentId)
+        ) {
+          this._dismissStaleDeepLinkedPhoto();
+        }
+        return;
+      }
+      if (
+        !this._isCurrentDeepLink(requestGeneration, target.mediaContentId)
+      ) {
+        return;
+      }
+
+      this._prepareDeepLinkHistory();
+      this._dismissLightbox();
+      this._openLightbox(url, item.title, images, index);
+    } catch (error) {
+      if (
+        this._isCurrentDeepLink(requestGeneration, target.mediaContentId)
+      ) {
+        this._dismissStaleDeepLinkedPhoto();
+        console.warn("HA Gallery: unable to open deep-linked photo", error);
+      }
+    }
+  }
+
+  private _isCurrentDeepLink(
+    requestGeneration: number,
+    mediaContentId: string
+  ): boolean {
+    const photo = photoQueryValue(window.location.search);
+    return (
+      this.isConnected &&
+      requestGeneration === this._deepLinkRequestGeneration &&
+      deepLinkedPhoto(this._initialBrowseId(), photo)?.mediaContentId ===
+        mediaContentId
+    );
+  }
+
+  private _dismissStaleDeepLinkedPhoto(): void {
+    this._lightboxHistory = false;
+    if (window.location.hash === `#${LIGHTBOX_HISTORY_HASH}`) {
+      const returnUrl = `${window.location.pathname}${window.location.search}`;
+      try {
+        const state =
+          history.state && typeof history.state === "object"
+            ? history.state
+            : {};
+        history.replaceState(state, "", returnUrl);
+      } catch {
+        // Ignore environments that block history writes.
+      }
+    }
+    this._dismissLightbox();
+  }
+
+  private _prepareDeepLinkHistory(): void {
+    if (!this._lightbox.url) return;
+
+    const returnUrl = `${window.location.pathname}${window.location.search}`;
+    const hasLightboxHash =
+      window.location.hash === `#${LIGHTBOX_HISTORY_HASH}`;
+    if (
+      this._lightboxHistory &&
+      this._lightboxReturnUrl === returnUrl &&
+      hasLightboxHash
+    ) {
+      return;
+    }
+
+    this._lightboxHistory = false;
+    if (!hasLightboxHash) return;
+
+    try {
+      const state =
+        history.state && typeof history.state === "object" ? history.state : {};
+      history.replaceState(state, "", returnUrl);
+    } catch {
+      // The next history capture can still fail safely on restricted WebViews.
+    }
+  }
 
   private readonly _onPopState = (event: PopStateEvent): void => {
     if (this._ignoreLightboxPop) {
@@ -95,6 +247,7 @@ export class HaGallery extends LitElement {
   public connectedCallback(): void {
     super.connectedCallback();
     window.addEventListener("popstate", this._onPopState, true);
+    window.addEventListener("location-changed", this._onLocationChanged);
   }
 
   public disconnectedCallback(): void {
@@ -106,6 +259,7 @@ export class HaGallery extends LitElement {
       window.cancelAnimationFrame(this._mediaUpdateFrame);
       this._mediaUpdateFrame = null;
     }
+    window.removeEventListener("location-changed", this._onLocationChanged);
   }
 
   protected updated(changedProperties: PropertyValues): void {
@@ -135,6 +289,7 @@ export class HaGallery extends LitElement {
 
   private async _loadRoot(): Promise<void> {
     await this._gallery.loadRoot(this._initialBrowseId());
+    await this._openDeepLinkedPhoto();
   }
 
   private _observeImageTiles(): void {
@@ -285,13 +440,16 @@ export class HaGallery extends LitElement {
     if (!this._lightboxHistory) return;
     this._lightboxHistory = false;
     this._ignoreLightboxPop = true;
+    this._ignoreNextLocationChanged = true;
     try {
       history.back();
     } catch {
       this._ignoreLightboxPop = false;
+      this._ignoreNextLocationChanged = false;
     }
     window.setTimeout(() => {
       this._ignoreLightboxPop = false;
+      this._ignoreNextLocationChanged = false;
     }, 100);
   }
 
