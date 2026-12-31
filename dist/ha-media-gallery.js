@@ -435,6 +435,8 @@ function t(t,e,i,r){var s,n=arguments.length,a=n<3?e:null===r?r=Object.getOwnPro
     overflow: hidden;
   }
   .lightbox-content {
+    width: 95vw;
+    height: 90vh;
     max-width: 95vw;
     max-height: 90vh;
     object-fit: contain;
@@ -448,6 +450,7 @@ function t(t,e,i,r){var s,n=arguments.length,a=n<3?e:null===r?r=Object.getOwnPro
   }
   .lightbox-content.video {
     width: min(95vw, 1280px);
+    height: auto;
     cursor: default;
     touch-action: auto;
     user-select: auto;

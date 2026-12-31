@@ -16,6 +16,8 @@ export const lightboxStyles = css`
     overflow: hidden;
   }
   .lightbox-content {
+    width: 95vw;
+    height: 90vh;
     max-width: 95vw;
     max-height: 90vh;
     object-fit: contain;
@@ -29,6 +31,7 @@ export const lightboxStyles = css`
   }
   .lightbox-content.video {
     width: min(95vw, 1280px);
+    height: auto;
     cursor: default;
     touch-action: auto;
     user-select: auto;
